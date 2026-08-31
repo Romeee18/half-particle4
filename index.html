@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Hand Particle - JavaScript</title>
+
+  <!-- MediaPipe Hands -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      font-family: Arial, sans-serif;
+    }
+
+    #canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      background: #000;
+    }
+
+    #video {
+      position: fixed;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #ui {
+      position: fixed;
+      z-index: 5;
+      top: max(16px, env(safe-area-inset-top));
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+
+    #status {
+      color: #fff;
+      background: rgba(15, 15, 15, 0.78);
+      border: 1px solid rgba(255,255,255,.15);
+      border-radius: 14px;
+      padding: 10px 13px;
+      font-size: 14px;
+      line-height: 1.25;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+
+    #start {
+      pointer-events: auto;
+      border: 0;
+      border-radius: 14px;
+      padding: 11px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fff;
+      background: #087cff;
+      cursor: pointer;
+    }
+
+    #start:disabled {
+      opacity: .55;
+      cursor: default;
+    }
+
+    #help {
+      position: fixed;
+      z-index: 5;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(255,255,255,.78);
+      background: rgba(0,0,0,.45);
+      padding: 9px 13px;
+      border-radius: 12px;
+      font-size: 13px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="canvas"></canvas>
+  <video id="video" autoplay playsinline muted></video>
+
+  <div id="ui">
+    <div id="status">Tekan "Mulai Kamera"</div>
+    <button id="start">Mulai Kamera</button>
+  </div>
+
+  <div id="help">Gerakkan tangan di depan kamera ✋</div>
+
+<script>
+"use strict";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d", { alpha: false });
+const statusEl = document.getElementById("status");
+const startBtn = document.getElementById("start");
+
+let W = 0;
+let H = 0;
+let running = false;
+let processing = false;
+let lastVideoTime = -1;
+
+// Titik tangan yang sudah diubah ke ukuran layar.
+let handPoints = [];
+
+// Kecepatan gerakan tangan untuk memberi efek momentum.
+let previousCenter = null;
+let handVelocity = { x: 0, y: 0 };
+
+// --------------------------------------------------
+// RESIZE
+// --------------------------------------------------
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+window.addEventListener("resize", resize);
+resize();
+
+// --------------------------------------------------
+// PARTICLES
+// --------------------------------------------------
+const particles = [];
+const PARTICLE_COUNT = 2200;
+
+function randomParticle() {
+  return {
+    x: Math.random() * W,
+    y: Math.random() * H,
+    vx: (Math.random() - 0.5) * 0.4,
+    vy: (Math.random() - 0.5) * 0.4,
+    size: Math.random() * 1.8 + 0.35,
+    life: Math.random() * Math.PI * 2
+  };
+}
+
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+  particles.push(randomParticle());
+}
+
+// --------------------------------------------------
+// ANIMASI
+// --------------------------------------------------
+function animate() {
+  // Background dengan sedikit jejak.
+  ctx.fillStyle = "rgba(0,0,0,0.16)";
+  ctx.fillRect(0, 0, W, H);
+
+  for (const p of particles) {
+    p.life += 0.02;
+
+    // Gerakan dasar yang sangat kecil.
+    p.vx += Math.cos(p.life + p.y * 0.003) * 0.003;
+    p.vy += Math.sin(p.life + p.x * 0.003) * 0.003;
+
+    // Setiap partikel mencari titik tangan terdekat.
+    let closest = null;
+    let closestDistSq = Infinity;
+
+    for (const h of handPoints) {
+      const dx = h.x - p.x;
+      const dy = h.y - p.y;
+      const d2 = dx * dx + dy * dy;
+
+      if (d2 < closestDistSq) {
+        closestDistSq = d2;
+        closest = h;
+      }
+    }
+
+    // Tarikan + sedikit dorongan dari gerakan tangan.
+    if (closest) {
+      const distance = Math.sqrt(closestDistSq);
+
+      if (distance < 320) {
+        const dx = closest.x - p.x;
+        const dy = closest.y - p.y;
+        const force = (1 - distance / 320);
+
+        p.vx += dx * 0.0045 * force;
+        p.vy += dy * 0.0045 * force;
+
+        // Saat dekat tangan, partikel ikut bergerak.
+        if (distance < 120) {
+          p.vx += handVelocity.x * 0.018 * force;
+          p.vy += handVelocity.y * 0.018 * force;
+        }
+      }
+    }
+
+    p.vx *= 0.955;
+    p.vy *= 0.955;
+
+    // Batasi kecepatan supaya tidak "meledak".
+    const speed = Math.hypot(p.vx, p.vy);
+    if (speed > 7) {
+      p.vx = (p.vx / speed) * 7;
+      p.vy = (p.vy / speed) * 7;
+    }
+
+    p.x += p.vx;
+    p.y += p.vy;
+
+    // Wrap layar.
+    if (p.x < -10) p.x = W + 10;
+    if (p.x > W + 10) p.x = -10;
+    if (p.y < -10) p.y = H + 10;
+    if (p.y > H + 10) p.y = -10;
+
+    // Gambar partikel dengan glow sederhana.
+    const alpha = 0.45 + Math.min(speed / 8, 1) * 0.45;
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(0, 155, 255, ${alpha})`;
+    ctx.fill();
+  }
+
+  requestAnimationFrame(animate);
+}
+
+animate();
+
+// --------------------------------------------------
+// MEDIAPIPE HANDS
+// --------------------------------------------------
+let hands;
+
+try {
+  hands = new Hands({
+    locateFile: (file) =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.55,
+    minTrackingConfidence: 0.55
+  });
+
+  hands.onResults((results) => {
+    const list = results.multiHandLandmarks;
+
+    if (!list || list.length === 0) {
+      handPoints = [];
+      previousCenter = null;
+
+      if (running) {
+        statusEl.textContent = "Mencari tangan... ✋";
+      }
+      return;
+    }
+
+    const landmarks = list[0];
+
+    // Ubah 21 landmark MediaPipe menjadi koordinat layar.
+    // Dibalik horizontal agar terasa seperti kaca/cermin.
+    const points = landmarks.map((p) => ({
+      x: (1 - p.x) * W,
+      y: p.y * H
+    }));
+
+    // Hitung pusat telapak untuk momentum.
+    const center = {
+      x: (points[0].x + points[5].x + points[9].x +
+          points[13].x + points[17].x) / 5,
+
+      y: (points[0].y + points[5].y + points[9].y +
+          points[13].y + points[17].y) / 5
+    };
+
+    if (previousCenter) {
+      handVelocity.x = center.x - previousCenter.x;
+      handVelocity.y = center.y - previousCenter.y;
+
+      // Batasi supaya stabil.
+      handVelocity.x = Math.max(-20, Math.min(20, handVelocity.x));
+      handVelocity.y = Math.max(-20, Math.min(20, handVelocity.y));
+    }
+
+    previousCenter = center;
+    handPoints = points;
+
+    statusEl.textContent = "✅ Tangan terdeteksi";
+  });
+
+} catch (err) {
+  statusEl.textContent = "MediaPipe gagal dimuat";
+  console.error(err);
+}
+
+// --------------------------------------------------
+// KAMERA
+// --------------------------------------------------
+async function startCamera() {
+  if (running) return;
+
+  if (!window.isSecureContext) {
+    statusEl.textContent =
+      "❌ Buka melalui HTTPS / GitHub Pages";
+    return;
+  }
+
+  if (!navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia) {
+    statusEl.textContent =
+      "❌ Browser tidak mendukung akses kamera";
+    return;
+  }
+
+  if (!hands) {
+    statusEl.textContent =
+      "❌ MediaPipe belum siap";
+    return;
+  }
+
+  startBtn.disabled = true;
+  statusEl.textContent = "Meminta izin kamera...";
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "user" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
+      audio: false
+    });
+
+    video.srcObject = stream;
+    await video.play();
+
+    running = true;
+    statusEl.textContent = "Kamera aktif — cari tangan...";
+
+    processCamera();
+
+  } catch (err) {
+    console.error(err);
+
+    let message = err.name || "Error";
+
+    if (err.name === "NotAllowedError") {
+      message = "Izin kamera ditolak. Izinkan kamera di Safari.";
+    } else if (err.name === "NotFoundError") {
+      message = "Kamera tidak ditemukan.";
+    } else if (err.name === "NotReadableError") {
+      message = "Kamera sedang dipakai aplikasi lain.";
+    } else if (err.name === "SecurityError") {
+      message = "Akses kamera diblokir. Gunakan HTTPS.";
+    }
+
+    statusEl.textContent = "❌ " + message;
+    startBtn.disabled = false;
+  }
+}
+
+// --------------------------------------------------
+// KIRIM FRAME KE MEDIAPIPE
+// --------------------------------------------------
+async function processCamera() {
+  if (!running) return;
+
+  if (!processing &&
+      video.readyState >= 2 &&
+      video.videoWidth > 0 &&
+      video.currentTime !== lastVideoTime) {
+
+    processing = true;
+    lastVideoTime = video.currentTime;
+
+    try {
+      await hands.send({ image: video });
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = "❌ Gagal memproses kamera";
+    }
+
+    processing = false;
+  }
+
+  requestAnimationFrame(processCamera);
+}
+
+startBtn.addEventListener("click", startCamera);
+</script>
+</body>
+</html>
